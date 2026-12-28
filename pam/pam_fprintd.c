@@ -61,7 +61,15 @@
 #define MAX_TRIES_MATCH "max-tries="
 #define TIMEOUT_MATCH "timeout="
 
+/* Markers carried in PAM_TEXT_INFO so graphical agents that understand the
+ * "conditional" option can tell a pending fingerprint verification (whose
+ * password prompt must stay hidden) from the end of that verification. Agents
+ * that do not know the markers simply display the text. */
+#define FP_CUE_PREFIX "fingerprint: "
+#define FP_END_PREFIX "fingerprint-end: "
+
 static bool debug = false;
+static bool conditional = false;
 static unsigned max_tries = DEFAULT_MAX_TRIES;
 static unsigned timeout = DEFAULT_TIMEOUT;
 
@@ -121,6 +129,18 @@ static bool
 send_err_msg (pam_handle_t *pamh, const char *msg)
 {
   return send_msg (pamh, msg, PAM_ERROR_MSG);
+}
+
+static bool
+send_fp_cue (pam_handle_t *pamh, const char *msg)
+{
+  char *buf = NULL;
+
+  if (asprintf (&buf, FP_CUE_PREFIX "%s", msg) < 0)
+    return false;
+  bool ok = send_info_msg (pamh, buf);
+  free (buf);
+  return ok;
 }
 
 static char *
@@ -200,7 +220,7 @@ typedef struct
 
   char         *driver;
 
-  bool          stop_got_pw;
+  volatile sig_atomic_t stop_got_pw;
   pid_t         ppid;
 } verify_data;
 
@@ -737,9 +757,17 @@ static void
 prompt_pw (void *d)
 {
   verify_data *data = d;
-  char *pw;
-  pam_prompt (data->pamh, PAM_PROMPT_ECHO_OFF, &pw, "Enter Password or Place finger on fingerprint reader: \n");
-  pam_set_item (data->pamh, PAM_AUTHTOK, pw);
+  char *pw = NULL;
+  int rc;
+
+  if (conditional)
+    rc = pam_prompt (data->pamh, PAM_PROMPT_ECHO_OFF, &pw, "Password");
+  else
+    rc = pam_prompt (data->pamh, PAM_PROMPT_ECHO_OFF, &pw, "Enter Password or Place finger on fingerprint reader: \n");
+
+  if (rc == PAM_SUCCESS)
+    pam_set_item (data->pamh, PAM_AUTHTOK, pw);
+
   data->stop_got_pw = true;
   if (debug)
     pam_syslog (data->pamh, LOG_DEBUG, "PW received, Should be killing parent");
@@ -788,12 +816,19 @@ do_auth (pam_handle_t *pamh, const char *username)
 
       signal (SIGUSR1, handle_sigusr1);
 
+      if (conditional)
+        send_fp_cue (pamh, _("Place your finger on the fingerprint reader"));
+
       pthread_t pw_prompt_thread;
       if (pthread_create (&pw_prompt_thread, NULL, (void*) &prompt_pw, data) != 0)
         send_err_msg (pamh, _("Failed to create thread"));
 
       int ret = do_verify(bus, data);
       pthread_cancel (pw_prompt_thread);
+      pthread_join (pw_prompt_thread, NULL);
+
+      if (conditional && ret != PAM_SUCCESS && !data->stop_got_pw)
+        send_info_msg (pamh, FP_END_PREFIX);
 
       /* Authenticating with fingerprint doesn't re-enable echo, so we have to */
       struct termios term;
@@ -850,11 +885,19 @@ pam_sm_authenticate (pam_handle_t *pamh, int flags, int argc,
   if (pam_get_user (pamh, &username, NULL) != PAM_SUCCESS)
     return PAM_AUTHINFO_UNAVAIL;
 
+  conditional = false;
+
   for (i = 0; i < argc; i++)
     {
       if (argv[i] != NULL)
         {
-          if (str_equal (argv[i], "debug"))
+          if (str_equal (argv[i], "conditional"))
+            {
+              conditional = true;
+              if (debug)
+                pam_syslog (pamh, LOG_DEBUG, "conditional prompt mode on");
+            }
+          else if (str_equal (argv[i], "debug"))
             {
               pam_syslog (pamh, LOG_DEBUG, "debug on");
               debug = true;
